@@ -25,6 +25,9 @@ var BURST_MAX_PER_DEVICE = 20;   // 1つの端末でこの件数を超えたら�
 // 消す前に、その月の利用回数（テキスト別・しきい値別）を「月別集計」シートに固定して残す。
 // 月別集計に入った月は、あとから除外端末・疑わしい記録のしきい値を変えても数え直さない。
 var ARCHIVE_SHEET = "月別集計";
+// 疑わしい記録がある月の生ログは、本人が「削除の確認」シートで✓を入れるまで消さない。
+var CONFIRM_SHEET = "削除の確認";
+var CONFIRM_HEADER = ["月", "疑わしい記録", "確認した（✓で削除）", "状態"];
 var RETENTION_MONTHS = 3;
 
 function excludedDeviceIds_(ss) {
@@ -67,9 +70,14 @@ function loadEvents_(ss) {
       };
     });
   var flags = suspiciousFlags(events, BURST_WINDOW_MIN, BURST_MAX_ALL, BURST_MAX_PER_DEVICE);
+  var suspiciousByMonth = {};
+  events.forEach(function (e, i) {
+    if (flags[i]) suspiciousByMonth[e.month] = (suspiciousByMonth[e.month] || 0) + 1;
+  });
   return {
     events: events.filter(function (e, i) { return !flags[i]; }),
     suspicious: flags.filter(function (f) { return f; }).length,
+    suspiciousByMonth: suspiciousByMonth,
     excludedDevices: Object.keys(excluded).length,
   };
 }
@@ -84,7 +92,11 @@ function runAnalysis() {
   var currentMonth = Utilities.formatDate(new Date(), tz, "yyyy-MM");
   // 終わった月を月別集計に固定してから、保存期間を過ぎた生ログを消す（この順番を崩さない）。
   var archive = archiveMonths_(ss, live.counts, currentMonth);
-  purgeRawLog_(ss, tz, purgeCutoff(currentMonth, RETENTION_MONTHS), archive.months);
+  var cutoff = purgeCutoff(currentMonth, RETENTION_MONTHS);
+  var confirm = readConfirm_(ss);
+  var held = purgeHolds(loaded.suspiciousByMonth, confirm.approved, cutoff, archive.months);
+  var deleted = purgeRawLog_(ss, tz, cutoff, archive.months, held);
+  updateConfirm_(ss, confirm, held, deleted, loaded.suspiciousByMonth, tz);
 
   var out = { counts: mergeCounts(archive.rows, live.counts, archive.months), gaps: live.gaps };
   // referrer が general の内訳行は（合計）と区別していないので表示しない。
@@ -113,7 +125,8 @@ function runAnalysis() {
   sheet.getRange(head, gapCol, lastRow - head + 1, 1).setNumberFormat("@");
 
   sheet.getRange(1, 1, 1, 3).setValues([["更新", Utilities.formatDate(new Date(), tz, "yyyy-MM-dd HH:mm"), "主な値は " + PRIMARY_THRESHOLD_MIN + " 分。数字は感度分析の幅（最小〜最大）とあわせて読む。" + COUNT_FROM + " 以降の記録を集計（それより前は動作確認として除外）。除外端末 " + loaded.excludedDevices + " 台の記録も除外。" +
-    (loaded.suspicious ? "【要確認】短時間に多すぎる疑わしい記録 " + loaded.suspicious + " 件を除外（生ログで確認）。" : "疑わしい記録はなし。")]]);
+    (loaded.suspicious ? "【要確認】短時間に多すぎる疑わしい記録 " + loaded.suspicious + " 件を除外（生ログで確認）。" : "疑わしい記録はなし。") +
+    (held.length ? "【削除待ち】" + held.join("・") + " の生ログは疑わしい記録があるため消していません。「" + CONFIRM_SHEET + "」シートで確認して✓を入れると、次の解析で消します。" : "")]]);
   sheet.getRange(3, 1).setValue("■ 利用回数（しきい値別）");
   sheet.getRange(3, gapCol).setValue("■ 同じ端末・同じテキストで連続して開いた間隔（残っている生ログの期間）");
   sheet.getRange(head, 1, 1, width).setValues([["期間", "text_id", "referrer", "開いた件数"]
@@ -167,10 +180,14 @@ function archiveMonths_(ss, liveCounts, currentMonth) {
   return { months: months, rows: rows };
 }
 
-// 生ログから、cutoffMonth より前の月で、月別集計に入っている月の行を消す。受け口と同じロックをとる。
-function purgeRawLog_(ss, tz, cutoffMonth, archivedMonths) {
+// 生ログから、cutoffMonth より前の月で、月別集計に入っていて、held（確認待ち）でない月の行を消す。
+// 受け口と同じロックをとる。消した月の一覧を返す。
+function purgeRawLog_(ss, tz, cutoffMonth, archivedMonths, held) {
   var raw = ss.getSheetByName("生ログ");
-  if (!raw) return;
+  if (!raw) return [];
+  var hold = {};
+  held.forEach(function (m) { hold[m] = true; });
+  var deletedMonths = {};
   var lock = LockService.getScriptLock();
   lock.waitLock(30000);
   try {
@@ -180,7 +197,10 @@ function purgeRawLog_(ss, tz, cutoffMonth, archivedMonths) {
       var t = values[i][0];
       if (!(t instanceof Date)) continue;
       var m = Utilities.formatDate(t, tz, "yyyy-MM");
-      if (m < cutoffMonth && archivedMonths[m]) del.push(i + 1); // シートの行番号
+      if (m < cutoffMonth && archivedMonths[m] && !hold[m]) {
+        del.push(i + 1); // シートの行番号
+        deletedMonths[m] = true;
+      }
     }
     // 下から、続いている行をまとめて消す（上から消すと行番号がずれる）
     for (var j = del.length - 1; j >= 0;) {
@@ -192,6 +212,60 @@ function purgeRawLog_(ss, tz, cutoffMonth, archivedMonths) {
   } finally {
     lock.releaseLock();
   }
+  return Object.keys(deletedMonths).sort();
+}
+
+// 「削除の確認」シートを読む（無ければ作る）。{ sheet, rows: {月: 行番号}, approved: {月: true} }
+function readConfirm_(ss) {
+  var sh = ss.getSheetByName(CONFIRM_SHEET);
+  if (!sh) {
+    sh = ss.insertSheet(CONFIRM_SHEET);
+    sh.getRange("A:A").setNumberFormat("@");
+    sh.getRange(1, 1, 1, CONFIRM_HEADER.length).setValues([CONFIRM_HEADER]).setFontWeight("bold");
+    sh.setFrozenRows(1);
+  }
+  var rows = {}, approved = {};
+  sh.getDataRange().getValues().slice(1).forEach(function (r, i) {
+    var m = r[0] instanceof Date ? Utilities.formatDate(r[0], ss.getSpreadsheetTimeZone(), "yyyy-MM") : String(r[0]);
+    if (!m) return;
+    rows[m] = i + 2;
+    if (r[2] === true) approved[m] = true;
+  });
+  return { sheet: sh, rows: rows, approved: approved };
+}
+
+// 確認待ちの月を書き足し・件数を更新し、消した月の状態を「削除済み」にする。
+function updateConfirm_(ss, confirm, held, deleted, suspiciousByMonth, tz) {
+  var sh = confirm.sheet;
+  var today = Utilities.formatDate(new Date(), tz, "yyyy-MM-dd");
+  held.forEach(function (m) {
+    var row = confirm.rows[m];
+    if (!row) {
+      row = sh.getLastRow() + 1;
+      sh.getRange(row, 1, 1, 2).setValues([[m, suspiciousByMonth[m]]]);
+      sh.getRange(row, 3).insertCheckboxes();
+      confirm.rows[m] = row;
+    } else {
+      sh.getRange(row, 2).setValue(suspiciousByMonth[m]);
+    }
+    sh.getRange(row, 4).setValue("削除待ち：生ログで疑わしい記録を確認し、✓を入れてください");
+  });
+  deleted.forEach(function (m) {
+    var row = confirm.rows[m];
+    if (row) sh.getRange(row, 4).setValue("削除済み（" + today + "）");
+  });
+}
+
+// 削除待ち（確認待ち）の月の一覧。毎月のレポートで本人に知らせる。
+function pendingConfirm_(ss) {
+  var sh = ss.getSheetByName(CONFIRM_SHEET);
+  if (!sh) return [];
+  return sh.getDataRange().getValues().slice(1)
+    .filter(function (r) { return r[0] !== "" && r[2] !== true && String(r[3]).indexOf("削除待ち") === 0; })
+    .map(function (r) {
+      var m = r[0] instanceof Date ? Utilities.formatDate(r[0], ss.getSpreadsheetTimeZone(), "yyyy-MM") : String(r[0]);
+      return { month: m, suspicious: Number(r[1]) };
+    });
 }
 
 // 前回の書式・メモ・固定を残さないように初期化する（clear() だけではメモ等が残る）。
@@ -398,6 +472,13 @@ function purgeCutoff(currentMonth, n) {
   var y = Number(currentMonth.slice(0, 4)), m = Number(currentMonth.slice(5, 7)) - n;
   while (m < 1) { m += 12; y--; }
   return y + "-" + (m < 10 ? "0" : "") + m;
+}
+
+// 消す時期が来ていても、疑わしい記録があって本人の確認（✓）がない月は消さない。その月の一覧を返す。
+function purgeHolds(suspiciousByMonth, approved, cutoffMonth, archivedMonths) {
+  return Object.keys(suspiciousByMonth).filter(function (m) {
+    return suspiciousByMonth[m] > 0 && m < cutoffMonth && archivedMonths[m] && !approved[m];
+  }).sort();
 }
 
 // 月別集計に書き足す月：生ログの集計にある月のうち、終わっていて（今月より前）、まだ入っていない月。

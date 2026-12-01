@@ -7,7 +7,7 @@ const vm = require("node:vm");
 const ctx = {};
 vm.createContext(ctx);
 vm.runInContext(fs.readFileSync(path.join(__dirname, "../gas/Analysis.gs"), "utf8"), ctx);
-const { countedFlags, buildReport, rankTexts, excludedDeviceIds_, suspiciousFlags, purgeCutoff, monthsToArchive, mergeCounts, monthlyReport } = ctx;
+const { countedFlags, buildReport, rankTexts, excludedDeviceIds_, suspiciousFlags, purgeCutoff, monthsToArchive, mergeCounts, monthlyReport, purgeHolds } = ctx;
 
 const MIN = 60 * 1000;
 const T0 = Date.UTC(2026, 9, 1, 1, 0);
@@ -161,4 +161,17 @@ console.log("ok");
   // 毎月のレポート：終わった月の、テキストごと（referrer は合計）の行だけ。
   const rep = JSON.parse(JSON.stringify(monthlyReport(merged, "2026-11")));
   assert.deepEqual(rep, [{ month: "2026-10", textId: "a", opens: 5, byThreshold: [4, 3] }]);
+}
+
+// 疑わしい記録がある月は、本人の確認（✓）があるまで生ログを消さない。
+{
+  const sus = { "2026-09": 3, "2026-10": 5, "2026-11": 0, "2027-01": 9 };
+  const archived = { "2026-09": true, "2026-10": true, "2026-11": true };
+  // 消す時期（2026-12 より前）で、月別集計に入っていて、疑わしい記録があり、未確認の月だけ
+  assert.deepEqual([...purgeHolds(sus, {}, "2026-12", archived)], ["2026-09", "2026-10"]);
+  // ✓ が入った月は消してよい
+  assert.deepEqual([...purgeHolds(sus, { "2026-09": true }, "2026-12", archived)], ["2026-10"]);
+  // 消す時期がまだの月・月別集計に入っていない月は、そもそも消さないので確認待ちにもしない
+  assert.deepEqual([...purgeHolds(sus, {}, "2026-10", archived)], ["2026-09"]);
+  assert.deepEqual([...purgeHolds({}, {}, "2027-06", archived)], []);
 }
