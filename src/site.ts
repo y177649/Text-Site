@@ -1,6 +1,6 @@
 // サイト全体の表示文言と設定。載せてよいかは公開ルール（非公開）の分類表で判定済みのものだけ。
 // プライバシーポリシーの改定日（記録の使い方を変えたら更新する）
-export const POLICY_REVISED = '2026年11月10日';
+export const POLICY_REVISED = '2026年12月1日';
 
 export const SITE = {
   name: '教材テキスト',

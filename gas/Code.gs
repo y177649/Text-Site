@@ -18,6 +18,9 @@ function doPost(e) {
   } catch (err) {
     return text_("bad request");
   }
+  // 毎月のレポート（PAIOS のワーカーが取りに来る）。合言葉はスクリプト プロパティ REPORT_KEY。
+  if (data && data.view === "report") return report_(data.key);
+
   // 形式が壊れた送信だけ捨てる（サイト以外からの送信やいたずら対策）。正しい形式の重複は全部残す。
   if (!data ||
       !TEXT_ID_PATTERN.test(String(data.text_id)) ||
@@ -49,6 +52,24 @@ function doGet(e) {
       .setMimeType(ContentService.MimeType.JSON);
   }
   return text_("ok");
+}
+
+// 月別集計（終わった月の、テキストごとの利用回数）だけを返す。生ログ・端末・時刻は返さない。
+// 合言葉が無い・違うときは、記録の受け口と同じ「bad request」を返す。
+function report_(key) {
+  var expected = PropertiesService.getScriptProperties().getProperty("REPORT_KEY");
+  if (!expected || typeof key !== "string" || key !== expected) return text_("bad request");
+  var ss = SpreadsheetApp.getActive();
+  var tz = ss.getSpreadsheetTimeZone();
+  var currentMonth = Utilities.formatDate(new Date(), tz, "yyyy-MM");
+  var body = {
+    generatedAt: Utilities.formatDate(new Date(), tz, "yyyy-MM-dd HH:mm"),
+    countFrom: COUNT_FROM,
+    thresholds: THRESHOLDS_MIN,
+    primary: PRIMARY_THRESHOLD_MIN,
+    months: monthlyReport(readArchive_(ss).rows, currentMonth),
+  };
+  return ContentService.createTextOutput(JSON.stringify(body)).setMimeType(ContentService.MimeType.JSON);
 }
 
 // 初回に1回だけ手で実行する：シートを作り、解析を毎日走らせるトリガーを入れる。

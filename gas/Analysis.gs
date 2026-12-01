@@ -21,6 +21,11 @@ var EXCLUDE_SHEET = "除外端末";
 var BURST_WINDOW_MIN = 10;       // この分数の中で
 var BURST_MAX_ALL = 50;          // 全体でこの件数を超えたら、その時間帯の記録をすべて疑わしいとする
 var BURST_MAX_PER_DEVICE = 20;   // 1つの端末でこの件数を超えたら、その端末のその時間帯の記録を疑わしいとする
+// 保存期間：月が終わってから3か月たった月の生ログを消す（生ログが残るのは最大でおよそ4か月分）。
+// 消す前に、その月の利用回数（テキスト別・しきい値別）を「月別集計」シートに固定して残す。
+// 月別集計に入った月は、あとから除外端末・疑わしい記録のしきい値を変えても数え直さない。
+var ARCHIVE_SHEET = "月別集計";
+var RETENTION_MONTHS = 3;
 
 function excludedDeviceIds_(ss) {
   var sh = ss.getSheetByName(EXCLUDE_SHEET);
@@ -75,7 +80,13 @@ function runAnalysis() {
   var loaded = loadEvents_(ss);
   var events = loaded.events;
 
-  var out = buildReport(events, THRESHOLDS_MIN);
+  var live = buildReport(events, THRESHOLDS_MIN);
+  var currentMonth = Utilities.formatDate(new Date(), tz, "yyyy-MM");
+  // 終わった月を月別集計に固定してから、保存期間を過ぎた生ログを消す（この順番を崩さない）。
+  var archive = archiveMonths_(ss, live.counts, currentMonth);
+  purgeRawLog_(ss, tz, purgeCutoff(currentMonth, RETENTION_MONTHS), archive.months);
+
+  var out = { counts: mergeCounts(archive.rows, live.counts, archive.months), gaps: live.gaps };
   // referrer が general の内訳行は（合計）と区別していないので表示しない。
   out.counts = out.counts.filter(function (c) { return c.referrer !== "general"; });
   var sheet = ss.getSheetByName(ANALYSIS_SHEET) || ss.insertSheet(ANALYSIS_SHEET);
@@ -104,7 +115,7 @@ function runAnalysis() {
   sheet.getRange(1, 1, 1, 3).setValues([["更新", Utilities.formatDate(new Date(), tz, "yyyy-MM-dd HH:mm"), "主な値は " + PRIMARY_THRESHOLD_MIN + " 分。数字は感度分析の幅（最小〜最大）とあわせて読む。" + COUNT_FROM + " 以降の記録を集計（それより前は動作確認として除外）。除外端末 " + loaded.excludedDevices + " 台の記録も除外。" +
     (loaded.suspicious ? "【要確認】短時間に多すぎる疑わしい記録 " + loaded.suspicious + " 件を除外（生ログで確認）。" : "疑わしい記録はなし。")]]);
   sheet.getRange(3, 1).setValue("■ 利用回数（しきい値別）");
-  sheet.getRange(3, gapCol).setValue("■ 同じ端末・同じテキストで連続して開いた間隔（全期間）");
+  sheet.getRange(3, gapCol).setValue("■ 同じ端末・同じテキストで連続して開いた間隔（残っている生ログの期間）");
   sheet.getRange(head, 1, 1, width).setValues([["期間", "text_id", "referrer", "開いた件数"]
     .concat(THRESHOLDS_MIN.map(function (m) { return m + "分"; }))
     .concat(["幅"])]);
@@ -113,6 +124,74 @@ function runAnalysis() {
   if (gapRows.length) sheet.getRange(head + 1, gapCol, gapRows.length, 4).setValues(gapRows);
 
   formatAnalysis_(sheet, out.counts, out.gaps, width, gapCol, head, lastRow);
+}
+
+// 月別集計を読む。{ sheet, months: {月: true}, rows: [集計行] } を返す（無ければシートを作る）。
+function readArchive_(ss) {
+  var sh = ss.getSheetByName(ARCHIVE_SHEET);
+  if (!sh) {
+    sh = ss.insertSheet(ARCHIVE_SHEET);
+    sh.getRange("A:C").setNumberFormat("@"); // 「2026-10」が日付に化けないように
+    sh.getRange(1, 1, 1, 4 + THRESHOLDS_MIN.length)
+      .setValues([["月", "text_id", "referrer", "開いた件数"].concat(THRESHOLDS_MIN.map(function (m) { return m + "分"; }))])
+      .setFontWeight("bold");
+    sh.setFrozenRows(1);
+  }
+  var rows = sh.getDataRange().getValues().slice(1)
+    .filter(function (r) { return r[0] !== "" && r[1] !== ""; })
+    .map(function (r) {
+      var month = r[0] instanceof Date ? Utilities.formatDate(r[0], ss.getSpreadsheetTimeZone(), "yyyy-MM") : String(r[0]);
+      return {
+        period: month, textId: String(r[1]), referrer: String(r[2]), opens: Number(r[3]),
+        byThreshold: THRESHOLDS_MIN.map(function (m, i) { return Number(r[4 + i]); }),
+      };
+    });
+  var months = {};
+  rows.forEach(function (r) { months[r.period] = true; });
+  return { sheet: sh, months: months, rows: rows };
+}
+
+// まだ月別集計に入っていない終わった月を書き足す。{ months, rows } を返す。
+function archiveMonths_(ss, liveCounts, currentMonth) {
+  var a = readArchive_(ss), sh = a.sheet, months = a.months, rows = a.rows;
+  var add = monthsToArchive(liveCounts, months, currentMonth);
+  if (add.length) {
+    var addSet = {};
+    add.forEach(function (m) { addSet[m] = true; months[m] = true; });
+    var fresh = liveCounts.filter(function (c) { return addSet[c.period]; });
+    sh.getRange(sh.getLastRow() + 1, 1, fresh.length, 4 + THRESHOLDS_MIN.length).setValues(fresh.map(function (c) {
+      return [c.period, c.textId, c.referrer, c.opens].concat(c.byThreshold);
+    }));
+    rows = rows.concat(fresh);
+  }
+  return { months: months, rows: rows };
+}
+
+// 生ログから、cutoffMonth より前の月で、月別集計に入っている月の行を消す。受け口と同じロックをとる。
+function purgeRawLog_(ss, tz, cutoffMonth, archivedMonths) {
+  var raw = ss.getSheetByName("生ログ");
+  if (!raw) return;
+  var lock = LockService.getScriptLock();
+  lock.waitLock(30000);
+  try {
+    var values = raw.getDataRange().getValues();
+    var del = [];
+    for (var i = 1; i < values.length; i++) {
+      var t = values[i][0];
+      if (!(t instanceof Date)) continue;
+      var m = Utilities.formatDate(t, tz, "yyyy-MM");
+      if (m < cutoffMonth && archivedMonths[m]) del.push(i + 1); // シートの行番号
+    }
+    // 下から、続いている行をまとめて消す（上から消すと行番号がずれる）
+    for (var j = del.length - 1; j >= 0;) {
+      var end = del[j], start = end;
+      while (j - 1 >= 0 && del[j - 1] === start - 1) { start--; j--; }
+      raw.deleteRows(start, end - start + 1);
+      j--;
+    }
+  } finally {
+    lock.releaseLock();
+  }
 }
 
 // 前回の書式・メモ・固定を残さないように初期化する（clear() だけではメモ等が残る）。
@@ -311,6 +390,59 @@ function order_(a, b, newestFirst) {
   if (a === b) return 0;
   var asc = a < b ? -1 : 1;
   return newestFirst ? -asc : asc;
+}
+
+// 「yyyy-MM」から n か月前の「yyyy-MM」。これより前の月の生ログを消す。
+// 例：2027-02 で 3 → 2026-11（2026-10 の生ログは、月末から3か月たった 2027-02 に消える）。
+function purgeCutoff(currentMonth, n) {
+  var y = Number(currentMonth.slice(0, 4)), m = Number(currentMonth.slice(5, 7)) - n;
+  while (m < 1) { m += 12; y--; }
+  return y + "-" + (m < 10 ? "0" : "") + m;
+}
+
+// 月別集計に書き足す月：生ログの集計にある月のうち、終わっていて（今月より前）、まだ入っていない月。
+function monthsToArchive(liveCounts, archivedMonths, currentMonth) {
+  var seen = {};
+  liveCounts.forEach(function (c) {
+    if (c.period !== "全期間" && c.period < currentMonth && !archivedMonths[c.period]) seen[c.period] = true;
+  });
+  return Object.keys(seen).sort();
+}
+
+// 月別集計の月はそちらの値を、それ以外の月は生ログからの値を使い、「全期間」は月の合計として作り直す。
+// 1回の利用はちょうど1つの月に数えられるので、月を足せば全期間になる。
+function mergeCounts(archivedRows, liveCounts, archivedMonths) {
+  var monthRows = archivedRows.concat(liveCounts.filter(function (c) {
+    return c.period !== "全期間" && !archivedMonths[c.period];
+  }));
+  var totals = {};
+  monthRows.forEach(function (c) {
+    var key = c.textId + "\u0000" + c.referrer;
+    var t = totals[key] = totals[key] || {
+      period: "全期間", textId: c.textId, referrer: c.referrer,
+      opens: 0, byThreshold: c.byThreshold.map(function () { return 0; }),
+    };
+    t.opens += c.opens;
+    c.byThreshold.forEach(function (v, i) { t.byThreshold[i] += v; });
+  });
+  var all = monthRows.map(function (c) {
+    return { period: c.period, textId: c.textId, referrer: c.referrer, opens: c.opens, byThreshold: c.byThreshold.slice() };
+  }).concat(Object.keys(totals).map(function (k) { return totals[k]; }));
+  all.forEach(function (c) {
+    c.min = Math.min.apply(null, c.byThreshold);
+    c.max = Math.max.apply(null, c.byThreshold);
+  });
+  all.sort(function (a, b) {
+    return order_(a.period, b.period, true) || order_(a.textId, b.textId) || order_(a.referrer, b.referrer);
+  });
+  return all;
+}
+
+// 毎月のレポート用：終わった月の、テキストごとの利用回数（referrer は合計）だけを返す。端末・時刻は含めない。
+function monthlyReport(counts, currentMonth) {
+  return counts
+    .filter(function (c) { return c.period !== "全期間" && c.period < currentMonth && c.textId !== ALL && c.referrer === ALL; })
+    .map(function (c) { return { month: c.period, textId: c.textId, opens: c.opens, byThreshold: c.byThreshold.slice() }; });
 }
 
 // 疑わしい記録の判定。events と同じ並びの true/false を返す（true＝疑わしい）。
