@@ -7,7 +7,7 @@ const vm = require("node:vm");
 const ctx = {};
 vm.createContext(ctx);
 vm.runInContext(fs.readFileSync(path.join(__dirname, "../gas/Analysis.gs"), "utf8"), ctx);
-const { countedFlags, buildReport, rankTexts, excludedDeviceIds_ } = ctx;
+const { countedFlags, buildReport, rankTexts, excludedDeviceIds_, suspiciousFlags } = ctx;
 
 const MIN = 60 * 1000;
 const T0 = Date.UTC(2026, 9, 1, 1, 0);
@@ -94,4 +94,25 @@ console.log("ok");
   assert.deepEqual(Object.keys(ids), ["abc-1"]);
   // device_id の列がなければ何も除外しない。
   assert.deepEqual(Object.keys(excludedDeviceIds_(sheetOf([["id"], ["abc-1"]]))), []);
+}
+
+// 疑わしい記録：10分以内に全体で上限を超える／1端末で上限を超える記録は、その範囲をすべて疑わしいとする。
+{
+  const flags = (evs, all, dev) => [...suspiciousFlags(evs, 10, all, dev)];
+  // 上限ちょうどまでは普通の記録（全体3件まで・1端末2件まで）
+  assert.deepEqual(flags([ev(0, "a", "x"), ev(1, "b", "x"), ev(2, "c", "x")], 3, 2), [false, false, false]);
+  // 全体で上限を超えると、その10分の記録はすべて疑わしい。10分より後の記録は普通。
+  assert.deepEqual(
+    flags([ev(0, "a", "x"), ev(1, "b", "x"), ev(2, "c", "x"), ev(3, "d", "x"), ev(30, "e", "x")], 3, 9),
+    [true, true, true, true, false],
+  );
+  // 1端末で上限を超えると、その端末の記録だけが疑わしい。並びは入力のまま返す。
+  assert.deepEqual(
+    flags([ev(2, "a", "x"), ev(0, "a", "y"), ev(1, "b", "x"), ev(1, "a", "x")], 99, 2),
+    [true, true, false, true],
+  );
+  // ちょうど10分あいていれば同じ範囲（10分以内）、それを超えれば別の範囲
+  assert.deepEqual(flags([ev(0, "a", "x"), ev(10, "b", "x")], 1, 9), [true, true]);
+  assert.deepEqual(flags([ev(0, "a", "x"), ev(10.5, "b", "x")], 1, 9), [false, false]);
+  assert.deepEqual(flags([], 1, 1), []);
 }

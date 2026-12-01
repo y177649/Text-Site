@@ -15,6 +15,12 @@ var COUNT_FROM = "2026-10-08 02:50:12";
 // 自分（管理者）の端末など、利用回数に入れたくない端末の device_id を「除外端末」シートに書く。
 // 載っている端末の記録は過去分も含めて解析・人気順の両方から外す（生ログには残す）。
 var EXCLUDE_SHEET = "除外端末";
+// 受け口は誰でも送れるので、偽の記録を大量に送られたときに回数が膨らまないよう、
+// 「短い時間に多すぎる記録」を疑わしいとみなして解析・人気順から外す（生ログには残す）。
+// しきい値は、普通の授業での利用では届かない大きさにしてある（変えるときは本人に確認する）。
+var BURST_WINDOW_MIN = 10;       // この分数の中で
+var BURST_MAX_ALL = 50;          // 全体でこの件数を超えたら、その時間帯の記録をすべて疑わしいとする
+var BURST_MAX_PER_DEVICE = 20;   // 1つの端末でこの件数を超えたら、その端末のその時間帯の記録を疑わしいとする
 
 function excludedDeviceIds_(ss) {
   var sh = ss.getSheetByName(EXCLUDE_SHEET);
@@ -36,8 +42,9 @@ function excludedDeviceIds_(ss) {
   return ids;
 }
 
-function runAnalysis() {
-  var ss = SpreadsheetApp.getActive();
+// 生ログを読み、集計に使う記録だけを返す（解析と人気順で共通）。
+// 動作確認の期間・除外端末・疑わしい記録を外す。生ログそのものは書き換えない。
+function loadEvents_(ss) {
   var raw = ss.getSheetByName("生ログ");
   var values = raw ? raw.getDataRange().getValues().slice(1) : [];
   var tz = ss.getSpreadsheetTimeZone();
@@ -54,6 +61,19 @@ function runAnalysis() {
         referrer: String(r[3]),
       };
     });
+  var flags = suspiciousFlags(events, BURST_WINDOW_MIN, BURST_MAX_ALL, BURST_MAX_PER_DEVICE);
+  return {
+    events: events.filter(function (e, i) { return !flags[i]; }),
+    suspicious: flags.filter(function (f) { return f; }).length,
+    excludedDevices: Object.keys(excluded).length,
+  };
+}
+
+function runAnalysis() {
+  var ss = SpreadsheetApp.getActive();
+  var tz = ss.getSpreadsheetTimeZone();
+  var loaded = loadEvents_(ss);
+  var events = loaded.events;
 
   var out = buildReport(events, THRESHOLDS_MIN);
   // referrer が general の内訳行は（合計）と区別していないので表示しない。
@@ -81,7 +101,8 @@ function runAnalysis() {
   sheet.getRange(head, 1, lastRow - head + 1, 3).setNumberFormat("@");
   sheet.getRange(head, gapCol, lastRow - head + 1, 1).setNumberFormat("@");
 
-  sheet.getRange(1, 1, 1, 3).setValues([["更新", Utilities.formatDate(new Date(), tz, "yyyy-MM-dd HH:mm"), "主な値は " + PRIMARY_THRESHOLD_MIN + " 分。数字は感度分析の幅（最小〜最大）とあわせて読む。" + COUNT_FROM + " 以降の記録を集計（それより前は動作確認として除外）。除外端末 " + Object.keys(excluded).length + " 台の記録も除外。"]]);
+  sheet.getRange(1, 1, 1, 3).setValues([["更新", Utilities.formatDate(new Date(), tz, "yyyy-MM-dd HH:mm"), "主な値は " + PRIMARY_THRESHOLD_MIN + " 分。数字は感度分析の幅（最小〜最大）とあわせて読む。" + COUNT_FROM + " 以降の記録を集計（それより前は動作確認として除外）。除外端末 " + loaded.excludedDevices + " 台の記録も除外。" +
+    (loaded.suspicious ? "【要確認】短時間に多すぎる疑わしい記録 " + loaded.suspicious + " 件を除外（生ログで確認）。" : "疑わしい記録はなし。")]]);
   sheet.getRange(3, 1).setValue("■ 利用回数（しきい値別）");
   sheet.getRange(3, gapCol).setValue("■ 同じ端末・同じテキストで連続して開いた間隔（全期間）");
   sheet.getRange(head, 1, 1, width).setValues([["期間", "text_id", "referrer", "開いた件数"]
@@ -290,6 +311,31 @@ function order_(a, b, newestFirst) {
   if (a === b) return 0;
   var asc = a < b ? -1 : 1;
   return newestFirst ? -asc : asc;
+}
+
+// 疑わしい記録の判定。events と同じ並びの true/false を返す（true＝疑わしい）。
+// windowMin 分以内に、全体で maxAll 件を超える／1つの端末で maxPerDevice 件を超える記録が集まっていたら、
+// その範囲の記録をすべて疑わしいとする。
+function suspiciousFlags(events, windowMin, maxAll, maxPerDevice) {
+  var flags = events.map(function () { return false; });
+  var limit = windowMin * 60 * 1000;
+  // idx は時刻順に並べた添字の列。しゃくとり法で windowMin 分以内に max を超える範囲を探す。
+  function mark(idx, max) {
+    var i = 0;
+    for (var j = 0; j < idx.length; j++) {
+      while (events[idx[j]].time - events[idx[i]].time > limit) i++;
+      if (j - i + 1 > max) {
+        for (var k = i; k <= j; k++) flags[idx[k]] = true;
+      }
+    }
+  }
+  var all = events.map(function (e, i) { return i; })
+    .sort(function (a, b) { return events[a].time - events[b].time; });
+  mark(all, maxAll);
+  var byDevice = {};
+  all.forEach(function (i) { (byDevice[events[i].deviceId] = byDevice[events[i].deviceId] || []).push(i); });
+  Object.keys(byDevice).forEach(function (d) { mark(byDevice[d], maxPerDevice); });
+  return flags;
 }
 
 // サイトの「おすすめのテキスト」用。主な値（90分）で数えた利用回数の多い順に text_id を返す。
