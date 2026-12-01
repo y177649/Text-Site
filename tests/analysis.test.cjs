@@ -7,7 +7,7 @@ const vm = require("node:vm");
 const ctx = {};
 vm.createContext(ctx);
 vm.runInContext(fs.readFileSync(path.join(__dirname, "../gas/Analysis.gs"), "utf8"), ctx);
-const { countedFlags, buildReport, rankTexts, excludedDeviceIds_, suspiciousFlags, purgeCutoff, monthsToArchive, mergeCounts, monthlyReport, purgeHolds } = ctx;
+const { countedFlags, buildReport, rankTexts, excludedDeviceIds_, suspiciousFlags, purgeCutoff, monthsToArchive, mergeCounts, monthlyReport, purgeHolds, archiveRows } = ctx;
 
 const MIN = 60 * 1000;
 const T0 = Date.UTC(2026, 9, 1, 1, 0);
@@ -174,4 +174,19 @@ console.log("ok");
   // 消す時期がまだの月・月別集計に入っていない月は、そもそも消さないので確認待ちにもしない
   assert.deepEqual([...purgeHolds(sus, {}, "2026-10", archived)], ["2026-09"]);
   assert.deepEqual([...purgeHolds({}, {}, "2027-06", archived)], []);
+}
+
+// 数える記録がない月（疑わしい記録・除外端末だけの月）も月別集計に入れる（合計0回の行）。
+// そうしないと、その月の生ログがいつまでも消えず、確認待ちにも載らない。
+{
+  const counts = [{ period: "2026-10", textId: "a", referrer: "（合計）", opens: 1, byThreshold: [1, 1] }];
+  assert.deepEqual([...monthsToArchive(counts, {}, "2027-01", ["2026-10", "2026-12", "2027-01"])], ["2026-10", "2026-12"]);
+  const rows = JSON.parse(JSON.stringify(archiveRows(counts, ["2026-10", "2026-12"], 2)));
+  assert.deepEqual(rows, [
+    { period: "2026-10", textId: "a", referrer: "（合計）", opens: 1, byThreshold: [1, 1] },
+    { period: "2026-12", textId: "（合計）", referrer: "（合計）", opens: 0, byThreshold: [0, 0] },
+  ]);
+  // 合計0回の月が入っても、月別レポートには出ない（テキストの行がないため）
+  assert.deepEqual(JSON.parse(JSON.stringify(monthlyReport(mergeCounts(rows, [], { "2026-10": true, "2026-12": true }), "2027-01")))
+    .map((r) => r.month), ["2026-10"]);
 }

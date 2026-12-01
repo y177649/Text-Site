@@ -58,6 +58,9 @@ function loadEvents_(ss) {
   var tz = ss.getSpreadsheetTimeZone();
   var countFrom = Utilities.parseDate(COUNT_FROM, tz, "yyyy-MM-dd HH:mm:ss").getTime();
   var excluded = excludedDeviceIds_(ss);
+  // 生ログにある月（数えない記録しかない月も含む）。保存期間で消す対象を漏らさないために使う。
+  var rawMonths = {};
+  values.forEach(function (r) { if (r[0] instanceof Date) rawMonths[Utilities.formatDate(r[0], tz, "yyyy-MM")] = true; });
   var events = values
     .filter(function (r) { return r[0] instanceof Date && r[0].getTime() >= countFrom && r[1] && r[2] && !excluded[String(r[1]).toLowerCase()]; })
     .map(function (r) {
@@ -78,6 +81,7 @@ function loadEvents_(ss) {
     events: events.filter(function (e, i) { return !flags[i]; }),
     suspicious: flags.filter(function (f) { return f; }).length,
     suspiciousByMonth: suspiciousByMonth,
+    rawMonths: Object.keys(rawMonths),
     excludedDevices: Object.keys(excluded).length,
   };
 }
@@ -91,7 +95,7 @@ function runAnalysis() {
   var live = buildReport(events, THRESHOLDS_MIN);
   var currentMonth = Utilities.formatDate(new Date(), tz, "yyyy-MM");
   // 終わった月を月別集計に固定してから、保存期間を過ぎた生ログを消す（この順番を崩さない）。
-  var archive = archiveMonths_(ss, live.counts, currentMonth);
+  var archive = archiveMonths_(ss, live.counts, currentMonth, loaded.rawMonths);
   var cutoff = purgeCutoff(currentMonth, RETENTION_MONTHS);
   var confirm = readConfirm_(ss);
   var held = purgeHolds(loaded.suspiciousByMonth, confirm.approved, cutoff, archive.months);
@@ -165,13 +169,15 @@ function readArchive_(ss) {
 }
 
 // まだ月別集計に入っていない終わった月を書き足す。{ months, rows } を返す。
-function archiveMonths_(ss, liveCounts, currentMonth) {
+// 数える記録が1件もない月（疑わしい記録・除外端末の記録だけの月）は、合計0回の行を入れる。
+// こうしないと、その月が月別集計に入らず、生ログがいつまでも消えない。
+function archiveMonths_(ss, liveCounts, currentMonth, rawMonths) {
   var a = readArchive_(ss), sh = a.sheet, months = a.months, rows = a.rows;
-  var add = monthsToArchive(liveCounts, months, currentMonth);
+  var add = monthsToArchive(liveCounts, months, currentMonth, rawMonths);
   if (add.length) {
     var addSet = {};
     add.forEach(function (m) { addSet[m] = true; months[m] = true; });
-    var fresh = liveCounts.filter(function (c) { return addSet[c.period]; });
+    var fresh = archiveRows(liveCounts, add, THRESHOLDS_MIN.length);
     sh.getRange(sh.getLastRow() + 1, 1, fresh.length, 4 + THRESHOLDS_MIN.length).setValues(fresh.map(function (c) {
       return [c.period, c.textId, c.referrer, c.opens].concat(c.byThreshold);
     }));
@@ -481,13 +487,29 @@ function purgeHolds(suspiciousByMonth, approved, cutoffMonth, archivedMonths) {
   }).sort();
 }
 
-// 月別集計に書き足す月：生ログの集計にある月のうち、終わっていて（今月より前）、まだ入っていない月。
-function monthsToArchive(liveCounts, archivedMonths, currentMonth) {
+// 月別集計に書き足す月：生ログの集計にある月と、生ログにある月（rawMonths）のうち、
+// 終わっていて（今月より前）、まだ入っていない月。
+function monthsToArchive(liveCounts, archivedMonths, currentMonth, rawMonths) {
   var seen = {};
-  liveCounts.forEach(function (c) {
-    if (c.period !== "全期間" && c.period < currentMonth && !archivedMonths[c.period]) seen[c.period] = true;
-  });
+  var add = function (m) { if (m !== "全期間" && m < currentMonth && !archivedMonths[m]) seen[m] = true; };
+  liveCounts.forEach(function (c) { add(c.period); });
+  (rawMonths || []).forEach(add);
   return Object.keys(seen).sort();
+}
+
+// 月別集計に書き足す行。数える記録がない月は、合計0回の行を1行だけ作る。
+function archiveRows(liveCounts, months, nThresholds) {
+  var out = [];
+  months.forEach(function (m) {
+    var rows = liveCounts.filter(function (c) { return c.period === m; });
+    if (!rows.length) {
+      var zeros = [];
+      for (var i = 0; i < nThresholds; i++) zeros.push(0);
+      rows = [{ period: m, textId: ALL, referrer: ALL, opens: 0, byThreshold: zeros }];
+    }
+    out = out.concat(rows);
+  });
+  return out;
 }
 
 // 月別集計の月はそちらの値を、それ以外の月は生ログからの値を使い、「全期間」は月の合計として作り直す。
