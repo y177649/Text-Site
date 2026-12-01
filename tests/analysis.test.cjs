@@ -7,7 +7,7 @@ const vm = require("node:vm");
 const ctx = {};
 vm.createContext(ctx);
 vm.runInContext(fs.readFileSync(path.join(__dirname, "../gas/Analysis.gs"), "utf8"), ctx);
-const { countedFlags, buildReport, rankTexts, excludedDeviceIds_, suspiciousFlags } = ctx;
+const { countedFlags, buildReport, rankTexts, excludedDeviceIds_, suspiciousFlags, purgeCutoff, monthsToArchive, mergeCounts, monthlyReport } = ctx;
 
 const MIN = 60 * 1000;
 const T0 = Date.UTC(2026, 9, 1, 1, 0);
@@ -115,4 +115,50 @@ console.log("ok");
   assert.deepEqual(flags([ev(0, "a", "x"), ev(10, "b", "x")], 1, 9), [true, true]);
   assert.deepEqual(flags([ev(0, "a", "x"), ev(10.5, "b", "x")], 1, 9), [false, false]);
   assert.deepEqual(flags([], 1, 1), []);
+}
+
+// 保存期間：月が終わってから3か月たった月の生ログを消す。
+{
+  assert.equal(purgeCutoff("2027-02", 3), "2026-11"); // 2026-10 は 2027-02 に消える
+  assert.equal(purgeCutoff("2027-01", 3), "2026-10"); // 2026-10 はまだ残る
+  assert.equal(purgeCutoff("2026-12", 12), "2025-12");
+  assert.equal(purgeCutoff("2026-03", 3), "2025-12");
+}
+
+// 月別集計に書き足すのは、終わった月（今月より前）で、まだ入っていない月だけ。
+{
+  const counts = [
+    { period: "全期間" }, { period: "2026-10" }, { period: "2026-11" }, { period: "2026-11" }, { period: "2026-12" },
+  ];
+  assert.deepEqual([...monthsToArchive(counts, {}, "2026-12")], ["2026-10", "2026-11"]);
+  assert.deepEqual([...monthsToArchive(counts, { "2026-10": true }, "2026-12")], ["2026-11"]);
+  assert.deepEqual([...monthsToArchive(counts, { "2026-10": true, "2026-11": true }, "2026-12")], []);
+}
+
+// 月別集計と生ログの合成：月別集計の月はそちらを使い、全期間は月の合計になる。
+{
+  const row = (period, textId, referrer, opens, byThreshold) => ({ period, textId, referrer, opens, byThreshold });
+  const archived = [
+    row("2026-10", "（合計）", "（合計）", 5, [4, 3]),
+    row("2026-10", "a", "（合計）", 5, [4, 3]),
+  ];
+  const live = [
+    row("全期間", "（合計）", "（合計）", 99, [99, 99]), // 生ログからの全期間は使わない
+    row("2026-10", "a", "（合計）", 1, [1, 1]),         // 生ログが一部消えた月は、月別集計を優先
+    row("2026-11", "（合計）", "（合計）", 2, [2, 1]),
+    row("2026-11", "a", "（合計）", 2, [2, 1]),
+  ];
+  const merged = JSON.parse(JSON.stringify(mergeCounts(archived, live, { "2026-10": true })));
+  const get = (p, t) => merged.find((c) => c.period === p && c.textId === t && c.referrer === "（合計）");
+  assert.deepEqual(get("全期間", "a"), { period: "全期間", textId: "a", referrer: "（合計）", opens: 7, byThreshold: [6, 4], min: 4, max: 6 });
+  assert.equal(get("2026-10", "a").opens, 5);
+  assert.equal(get("2026-11", "a").opens, 2);
+  assert.equal(merged.length, 6);
+  // 並び順：全期間 → 新しい月の順、各期間の先頭は合計行
+  assert.deepEqual(merged.map((c) => c.period), ["全期間", "全期間", "2026-11", "2026-11", "2026-10", "2026-10"]);
+  assert.equal(merged[0].textId, "（合計）");
+
+  // 毎月のレポート：終わった月の、テキストごと（referrer は合計）の行だけ。
+  const rep = JSON.parse(JSON.stringify(monthlyReport(merged, "2026-11")));
+  assert.deepEqual(rep, [{ month: "2026-10", textId: "a", opens: 5, byThreshold: [4, 3] }]);
 }
