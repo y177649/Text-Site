@@ -68,6 +68,7 @@ function report_(key) {
     thresholds: THRESHOLDS_MIN,
     primary: PRIMARY_THRESHOLD_MIN,
     months: monthlyReport(readArchive_(ss).rows, currentMonth),
+    pendingConfirm: pendingConfirm_(ss), // 疑わしい記録があり、本人の確認を待って生ログを消していない月
   };
   return ContentService.createTextOutput(JSON.stringify(body)).setMimeType(ContentService.MimeType.JSON);
 }
